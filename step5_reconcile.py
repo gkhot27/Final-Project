@@ -85,23 +85,43 @@ def resolve_cik(con, arg):
 
 
 def load_events(con, cik):
-    q = """
-    WITH s AS (SELECT * FROM v_submission WHERE issuer_cik = ?)
+    parts = ["""
     SELECT 'trans' AS event_type, s.accession, s.filing_date, s.form_type, s.source,
            o.owner_cik, o.owner_name, o.relationship, o.title,
            coalesce(t.trans_date, s.period_of_report) AS event_date, t.deemed_date,
            t.row_sk, t.security_title, t.direct_indirect, t.nature, t.trans_code,
            t.timeliness, t.acq_disp, t.shares, t.price, t.shares_after, t.footnote_ids
-    FROM s JOIN v_trans t USING (accession) JOIN v_owner o USING (accession)
-    UNION ALL
+    FROM s JOIN v_trans t USING (accession) JOIN v_owner o USING (accession)"""]
+    parts.append("""
     SELECT 'holding', s.accession, s.filing_date, s.form_type, s.source,
            o.owner_cik, o.owner_name, o.relationship, o.title,
            coalesce(s.period_of_report, s.filing_date), NULL,
            h.row_sk, h.security_title, h.direct_indirect, h.nature, NULL,
            NULL, NULL, NULL, NULL, h.shares_after, h.footnote_ids
-    FROM s JOIN v_holding h USING (accession) JOIN v_owner o USING (accession)
-    """
+    FROM s JOIN v_holding h USING (accession) JOIN v_owner o USING (accession)""")
+    if _view_exists(con, "v_deriv_trans"):
+        parts.append("""
+    SELECT 'deriv_trans', s.accession, s.filing_date, s.form_type, s.source,
+           o.owner_cik, o.owner_name, o.relationship, o.title,
+           coalesce(t.trans_date, s.period_of_report), t.deemed_date,
+           t.row_sk, t.security_title, t.direct_indirect, t.nature, t.trans_code,
+           t.timeliness, t.acq_disp, t.shares, t.price, t.shares_after, t.footnote_ids
+    FROM s JOIN v_deriv_trans t USING (accession) JOIN v_owner o USING (accession)""")
+    if _view_exists(con, "v_deriv_holding"):
+        parts.append("""
+    SELECT 'deriv_holding', s.accession, s.filing_date, s.form_type, s.source,
+           o.owner_cik, o.owner_name, o.relationship, o.title,
+           coalesce(s.period_of_report, s.filing_date), NULL,
+           h.row_sk, h.security_title, h.direct_indirect, h.nature, NULL,
+           NULL, NULL, NULL, NULL, h.shares_after, h.footnote_ids
+    FROM s JOIN v_deriv_holding h USING (accession) JOIN v_owner o USING (accession)""")
+    q = "WITH s AS (SELECT * FROM v_submission WHERE issuer_cik = ?) " + " UNION ALL ".join(parts)
     return con.execute(q, [cik]).df()
+
+
+def _view_exists(con, name):
+    return con.execute("SELECT count(*) FROM information_schema.views "
+                       "WHERE lower(table_name)=lower(?)", [name]).fetchone()[0] > 0
 
 
 def load_footnotes(con, accessions):
@@ -133,7 +153,7 @@ def reconcile(ev, footnotes):
             rep, delta, exp, status = r["shares_after"], r["delta"], np.nan, ""
             gap = (r["event_date"] - last_date).days if (last_date is not None and
                                                           pd.notna(r["event_date"])) else 0
-            if r["event_type"] == "holding":
+            if r["event_type"] in ("holding", "deriv_holding"):
                 if pd.isna(rep):
                     status = "holding (no total)"
                 elif bal is not None and abs(rep - bal) > max(0.01, 1e-6 * abs(rep)):
@@ -187,7 +207,8 @@ def deadline(trade_date):
 
 
 def late_filings(ev):
-    t = ev[(ev["event_type"] == "trans") & (ev["form_type"] == "4")].copy()
+    t = ev[ev["event_type"].isin(["trans", "deriv_trans"]) &
+           ev["form_type"].isin(["4", "4/A"])].copy()
     if t.empty:
         return t
     t["trade_date"] = t["deemed_date"].fillna(t["event_date"])
@@ -250,8 +271,70 @@ def main(arg):
     (out / "summary.txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
+def discover_cached_ciks():
+    """Find CIKs with cached filings and successfully inserted API records."""
+
+    con = connect()
+
+    try:
+        api_ciks = {
+            int(r[0])
+            for r in con.execute("""
+                SELECT DISTINCT issuer_cik
+                FROM v_submission
+                WHERE issuer_cik IS NOT NULL
+                  AND lower(source) = 'api'
+            """).fetchall()
+        }
+    finally:
+        con.close()
+
+    cache_dir = config.XML_CACHE
+
+    if not cache_dir.exists():
+        sys.exit(f"XML cache directory not found: {cache_dir}")
+
+    found = []
+
+    for folder in cache_dir.iterdir():
+        if not folder.is_dir() or not folder.name.isdigit():
+            continue
+
+        cik = int(folder.name)
+
+        if cik not in api_ciks:
+            continue
+
+        if any(p.is_file() for p in folder.rglob("*")):
+            found.append(str(cik))
+
+    return sorted(set(found), key=int)
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    main(sys.argv[1])
+
+    ciks = discover_cached_ciks()
+
+    if not ciks:
+        sys.exit("No companies with cached and API-inserted filings found.")
+
+    print(f"\nFound {len(ciks)} companies to reconcile.")
+
+    successful = 0
+    failed = 0
+
+    for i, cik in enumerate(ciks, 1):
+        print(f"\n{'=' * 60}")
+        print(f"Reconciling {i}/{len(ciks)}: CIK {cik}")
+        print(f"{'=' * 60}")
+
+        try:
+            main(cik)
+            successful += 1
+
+        except Exception as e:
+            failed += 1
+            print(f"ERROR reconciling CIK {cik}: {e}")
+
+    print("\nRECONCILIATION COMPLETE")
+    print(f"Successful: {successful}")
+    print(f"Failed: {failed}")

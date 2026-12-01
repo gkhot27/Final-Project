@@ -1,3 +1,4 @@
+
 """Step 4: fill the gaps the bulk data doesn't cover (current quarter, 2003-2005) by
 listing the company's Form 4s via the EDGAR API and fetching each XML.
 
@@ -5,11 +6,13 @@ Usage:
   python step4_backfill_api.py AAPL                       # every Form 4 missing from the DB
   python step4_backfill_api.py AAPL --since 2003-01-01 --until 2005-12-31
   python step4_backfill_api.py AAPL --fts                 # also query full-text search
+  python step4_backfill_api.py --all                      # every company in the DB
+  python step4_backfill_api.py --all --since 2003-01-01 --until 2005-12-31
 
 How filings are found:
   * data.sec.gov/submissions/CIK##########.json is EDGAR's index of every filing that
-    lists the company (Form 4s appear under the issuer). It's complete and exact, so it
-    is the primary source.
+    lists the company (Form 4s appear under the issuer). It's complete and exact, so
+    it is the primary source.
   * efts.sec.gov full-text search (--fts) is the lookup from the project plan; it only
     covers 2001+ and matches text, so hits are filtered to this issuer's CIK.
 Any accession already in the database (from bulk data) is skipped.
@@ -57,7 +60,7 @@ def list_from_fts(cik, name, since, until):
         for h in hits:
             src = h.get("_source", {})
             if str(cik).zfill(10) not in src.get("ciks", []):
-                continue          # text matched, but filing is about another issuer
+                continue
             acc, _, doc = h["_id"].partition(":")
             out.append({"accession": acc, "filing_date": src.get("file_date"),
                         "form": src.get("form", "4"), "doc": doc})
@@ -84,50 +87,100 @@ def insert_rows(con, parsed, quarter):
         con.unregister("df_in")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("ticker")
-    ap.add_argument("--since", default="2001-01-01")
-    ap.add_argument("--until", default=dt.date.today().isoformat())
-    ap.add_argument("--fts", action="store_true", help="also use EDGAR full-text search")
-    a = ap.parse_args()
+def backfill_issuer(con, cik, name, ticker, a):
+    print(f"\n{ticker or cik}: CIK {cik} ({name})")
 
-    cik, name, ticker = lookup(a.ticker)
-    print(f"{ticker or a.ticker}: CIK {cik} ({name})")
     found = {f["accession"]: f for f in list_from_submissions(cik)}
     if a.fts and name:
         for f in list_from_fts(cik, name, a.since, a.until):
             found.setdefault(f["accession"], f)
-    filings = [f for f in found.values() if a.since <= f["filing_date"] <= a.until]
 
-    con = connect()
+    filings = [f for f in found.values()
+               if a.since <= f["filing_date"] <= a.until]
+
     have = set()
     if _table_exists(con, "submission"):
-        have = {r[0] for r in con.execute("SELECT DISTINCT ACCESSION_NUMBER FROM submission").fetchall()}
-    todo = sorted((f for f in filings if f["accession"] not in have), key=lambda f: f["filing_date"])
-    print(f"{len(filings)} Form 4 filings in range, {len(filings) - len(todo)} already in DB, "
+        have = {
+            r[0] for r in con.execute(
+                "SELECT DISTINCT ACCESSION_NUMBER FROM submission"
+            ).fetchall()
+        }
+
+    todo = sorted(
+        (f for f in filings if f["accession"] not in have),
+        key=lambda f: f["filing_date"]
+    )
+
+    print(f"{len(filings)} Form 4 filings in range, "
+          f"{len(filings) - len(todo)} already in DB, "
           f"{len(todo)} to fetch")
 
     ok = unstructured = missing = 0
+
     for i, f in enumerate(todo, 1):
         acc_nodash = f["accession"].replace("-", "")
         doc = f["doc"] if f["doc"].lower().endswith(".xml") else f"{f['accession']}.txt"
         url = config.ARCHIVE_URL.format(cik=cik, acc_nodash=acc_nodash, doc=doc)
-        text = sec_client.get_text_cached(url, config.XML_CACHE / str(cik) / f"{acc_nodash}_{doc}")
+        text = sec_client.get_text_cached(
+            url, config.XML_CACHE / str(cik) / f"{acc_nodash}_{doc}"
+        )
         if text is None:
             missing += 1
             continue
         parsed = form4_parser.parse(text, f["accession"], f["filing_date"])
         if parsed is None:
-            unstructured += 1          # pre-XML plain-text filing
+            unstructured += 1
             continue
         insert_rows(con, parsed, quarter_of(f["filing_date"]))
         ok += 1
         if i % 50 == 0:
             print(f"  {i}/{len(todo)} ...")
-    create_views(con)
-    con.close()
-    print(f"Done: {ok} parsed and stored, {unstructured} plain-text (no XML), {missing} not found")
+
+    print(f"  Done: {ok} parsed and stored, "
+          f"{unstructured} plain-text (no XML), {missing} not found")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ticker", nargs="?")
+    ap.add_argument("--all", action="store_true",
+                    help="backfill every issuer in the existing database")
+    ap.add_argument("--since", default="2001-01-01")
+    ap.add_argument("--until", default=dt.date.today().isoformat())
+    ap.add_argument("--fts", action="store_true", help="also use EDGAR full-text search")
+    a = ap.parse_args()
+
+    if a.all and a.ticker:
+        ap.error("Provide either a ticker or --all, not both.")
+    if not a.all and not a.ticker:
+        ap.error("Provide a ticker or use --all.")
+
+    con = connect()
+
+    try:
+        if a.all:
+            issuers = con.execute("""
+                SELECT issuer_cik, MAX(issuer_name), MAX(ticker)
+                FROM v_submission
+                WHERE issuer_cik IS NOT NULL
+                GROUP BY issuer_cik
+                ORDER BY issuer_cik
+            """).fetchall()
+
+            print(f"Found {len(issuers)} companies in the database.")
+
+            for i, (cik, name, ticker) in enumerate(issuers, 1):
+                print(f"\nCompany {i}/{len(issuers)}")
+                backfill_issuer(con, int(cik), name or "", ticker or "", a)
+
+        else:
+            cik, name, ticker = lookup(a.ticker)
+            backfill_issuer(con, cik, name, ticker or a.ticker, a)
+
+        create_views(con)
+
+    finally:
+        con.close()
 
 
 if __name__ == "__main__":
